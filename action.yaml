@@ -68,6 +68,8 @@ runs:
         if (
             not value
             or value != value.strip()
+            or value.startswith("\ufeff")
+            or value.endswith("\ufeff")
             or path.is_absolute()
             or any(part in ['', '.', '..'] for part in value.split('/'))
             or any(ord(c) < 32 for c in value)
