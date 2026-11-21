@@ -57,6 +57,8 @@ class CheckoutContainmentTests(unittest.TestCase):
             {"INPUT_PATH": "../outside"},
             {"INPUT_PATH": " link/child"},
             {"INPUT_PATH": "link/child "},
+            {"INPUT_PATH": "\ufefflink/child"},
+            {"INPUT_PATH": "link/child\ufeff"},
         ]:
             with (
                 self.subTest(overrides=overrides),
@@ -74,7 +76,11 @@ class CheckoutContainmentTests(unittest.TestCase):
                     "INPUT_PATH": "source",
                     **overrides,
                 }
-                if overrides.get("INPUT_PATH") == " link/child":
+                if overrides.get("INPUT_PATH") in {
+                    " link/child",
+                    "\ufefflink/child",
+                    "link/child\ufeff",
+                }:
                     (Path(tmp) / "link").symlink_to(Path(tmp).parent, target_is_directory=True)
                 result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True)
                 if overrides:
