@@ -90,6 +90,46 @@ class CheckoutContainmentTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(output.read_text(), f"sha={'a' * 40}\n")
 
+    def test_symlink_containment_rejects_escape_and_allows_inside(self) -> None:
+        """Check resolved containment independently of whitespace normalization."""
+        script = textwrap.dedent(
+            re.findall(r"^      run: \|\n((?:        .*\n|\n)+)", ACTION.read_text(), re.M)[0]
+        )
+        for contained in (False, True):
+            with (
+                self.subTest(contained=contained),
+                tempfile.TemporaryDirectory(prefix="symlink-containment-test-") as tmp,
+            ):
+                root = Path(tmp)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                target = workspace / "target" if contained else root / "outside"
+                target.mkdir()
+                (workspace / "link").symlink_to(target, target_is_directory=True)
+                output = root / "outputs"
+                environment = {
+                    "PATH": os.environ["PATH"],
+                    "HOME": tmp,
+                    "GITHUB_WORKSPACE": str(workspace),
+                    "GITHUB_OUTPUT": str(output),
+                    "INPUT_SHA": "a" * 40,
+                    "INPUT_HEAD": "",
+                    "INPUT_REPO": "Example/target",
+                    "INPUT_PATH": "link/child",
+                }
+                result = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=workspace,
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode == 0, contained, result.stderr)
+                if contained:
+                    self.assertEqual(output.read_text(), f"sha={'a' * 40}\n")
+                else:
+                    self.assertFalse(output.exists())
+
     def test_git_version_check_requires_2_28(self) -> None:
         """Reject versions that trigger the pinned checkout's archive fallback."""
         script = textwrap.dedent(
