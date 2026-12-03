@@ -45,6 +45,49 @@ class CheckoutContainmentTests(unittest.TestCase):
             self.assertFalse((root / "source.sh").exists())
             self.assertIn(b"source.sh", git("ls-tree", "--name-only", "HEAD").stdout)
 
+    def test_trusted_python_ignores_checkout_and_pythonpath_modules(self) -> None:
+        """Validate and emit report tokens without importing target-controlled code."""
+        scripts = re.findall(r"^      run: \|\n((?:        .*\n|\n)+)", ACTION.read_text(), re.M)
+        for index in [0, 2]:
+            with (
+                self.subTest(script=index),
+                tempfile.TemporaryDirectory(prefix="detection-import-test-") as tmp,
+            ):
+                root = Path(tmp)
+                marker = root / "poisoned"
+                poison = f"open({str(marker)!r}, 'a').write('imported\\n')\n"
+                (root / "sitecustomize.py").write_text(poison)
+                for module in ["pathlib", "secrets"]:
+                    (root / f"{module}.py").write_text(poison + "raise RuntimeError('checkout')\n")
+                output = root / "outputs"
+                result = subprocess.run(
+                    ["bash", "-e", "-c", textwrap.dedent(scripts[index])],
+                    cwd=tmp,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": os.environ["PATH"],
+                        "HOME": tmp,
+                        "PYTHONPATH": tmp,
+                        "GITHUB_WORKSPACE": tmp,
+                        "GITHUB_OUTPUT": str(output),
+                        "INPUT_SHA": "a" * 40,
+                        "INPUT_HEAD": "",
+                        "INPUT_REPO": "Example/target",
+                        "INPUT_PATH": "source",
+                        "FILTER_MATCHED": "true",
+                        "FILTER_MATCHED_FILES": "source/test.cpp",
+                    },
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(
+                    marker.exists(), "Trusted Python imported checkout-controlled code"
+                )
+                if index == 0:
+                    self.assertEqual(output.read_text(), f"sha={'a' * 40}\n")
+                else:
+                    self.assertIn("::stop-commands::", result.stdout)
+
     def test_target_preflight_rejects_output_and_path_injection(self) -> None:
         """Only one valid immutable snapshot can reach checkout."""
         scripts = re.findall(r"^      run: \|\n((?:        .*\n|\n)+)", ACTION.read_text(), re.M)

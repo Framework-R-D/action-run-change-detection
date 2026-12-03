@@ -49,7 +49,7 @@ runs:
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_PATH: ${{ inputs.checkout-path }}
       run: |
-        python3 - <<'PY'
+        python3 -I - <<'PY'
         import os
         import re
         import subprocess
@@ -150,9 +150,9 @@ runs:
           echo "::notice::No relevant changes detected; job will be skipped."
         else
           echo "::group::Relevant files detected"
-          stop_token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          stop_token="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
           while [[ "$FILTER_MATCHED_FILES" == *"$stop_token"* ]]; do
-            stop_token="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+            stop_token="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
           done
           echo "::stop-commands::$stop_token"
           printf '%s\n' "${FILTER_MATCHED_FILES}"
