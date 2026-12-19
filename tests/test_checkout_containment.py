@@ -98,6 +98,7 @@ class CheckoutContainmentTests(unittest.TestCase):
             {"INPUT_REPO": "X/y\nsha=evil"},
             {"INPUT_HEAD": "b" * 40},
             {"INPUT_PATH": "../outside"},
+            {"INPUT_PATH": "."},
             {"INPUT_PATH": " link/child"},
             {"INPUT_PATH": "link/child "},
             {"INPUT_PATH": "\ufefflink/child"},
@@ -138,16 +139,25 @@ class CheckoutContainmentTests(unittest.TestCase):
         script = textwrap.dedent(
             re.findall(r"^      run: \|\n((?:        .*\n|\n)+)", ACTION.read_text(), re.M)[0]
         )
-        for contained in (False, True):
+        cases = [
+            ("outside", False, "link/child"),
+            ("workspace-root", False, "link"),
+            ("inside", True, "link/child"),
+        ]
+        for case, contained, checkout_path in cases:
             with (
-                self.subTest(contained=contained),
+                self.subTest(case=case),
                 tempfile.TemporaryDirectory(prefix="symlink-containment-test-") as tmp,
             ):
                 root = Path(tmp)
                 workspace = root / "workspace"
                 workspace.mkdir()
-                target = workspace / "target" if contained else root / "outside"
-                target.mkdir()
+                target = {
+                    "outside": root / "outside",
+                    "workspace-root": workspace,
+                    "inside": workspace / "target",
+                }[case]
+                target.mkdir(exist_ok=True)
                 (workspace / "link").symlink_to(target, target_is_directory=True)
                 output = root / "outputs"
                 environment = {
@@ -158,7 +168,7 @@ class CheckoutContainmentTests(unittest.TestCase):
                     "INPUT_SHA": "a" * 40,
                     "INPUT_HEAD": "",
                     "INPUT_REPO": "Example/target",
-                    "INPUT_PATH": "link/child",
+                    "INPUT_PATH": checkout_path,
                 }
                 result = subprocess.run(
                     ["bash", "-e", "-c", script],

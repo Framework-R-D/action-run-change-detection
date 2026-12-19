@@ -75,8 +75,9 @@ runs:
             or any(ord(c) < 32 for c in value)
         ):
             raise SystemExit('Invalid checkout path')
-        if not (root / path).resolve().is_relative_to(root):
-            raise SystemExit('Checkout path escapes workspace')
+        resolved_path = (root / path).resolve()
+        if resolved_path == root or not resolved_path.is_relative_to(root):
+            raise SystemExit('Checkout path must resolve to a workspace subdirectory')
         version = subprocess.run(['git', '--version'], check=True, capture_output=True, text=True).stdout
         match = re.search(r'(\d+)\.(\d+)', version)
         if not match or tuple(map(int, match.groups())) < (2, 28):
