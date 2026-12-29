@@ -38,6 +38,8 @@ It does not check out source files, initialize submodules, or reuse an existing 
 Git 2.28 or newer is required, and `head-ref`, when supplied, must equal the source SHA.
 Legacy branch-only callers must propagate their resolved `sha` before adopting this release.
 The fetch uses the caller's token permissions and contacts only the runner's HTTPS GitHub origin, without redirects or persisted credentials.
+It requests branch and tag history with `blob:none` first and fetches the immutable SHA directly only if that commit is missing.
+The action hydrates blobs needed for rename comparison before invoking the relevance detector offline.
 As with the previous checkout step, the action rejects the fork repository named in a privileged PR event or a source SHA that matches that fork PR's snapshot metadata.
 This guard applies to `pull_request_target` and fork PR-origin `workflow_run` events, not ordinary `pull_request` events.
 Git-only change detection does not authorize later execution of the target code.

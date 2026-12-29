@@ -128,8 +128,9 @@ def repository_url(server: str, repo: str) -> str:
     raise SystemExit("Change detection requires an HTTPS GitHub server origin")
 
 
-def populate_store(store: Path, url: str, sha: str, token: str) -> None:
-    # A fresh config and empty template keep checkout-local config and hooks out of the fetch.
+def run_git(
+    store: Path, *args: str, token: str | None = None, check: bool = True
+) -> subprocess.CompletedProcess[bytes]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.pop("DETECTION_TOKEN", None)
     env.update(
@@ -139,48 +140,58 @@ def populate_store(store: Path, url: str, sha: str, token: str) -> None:
         GIT_CONFIG_GLOBAL=os.devnull,
         GIT_TERMINAL_PROMPT="0",
         GIT_ASKPASS="false",
+        # A missing object during an offline check must not trigger a promisor fetch.
+        GIT_ALLOW_PROTOCOL="" if token is None else "https",
     )
+    options = []
+    if token is not None:
+        options = ["-c", "http.followRedirects=false", "-c", "credential.helper="]
+        if token:
+            options.extend(["-c", f"credential.helper={CREDENTIAL_HELPER}"])
+            env["DETECTION_TOKEN"] = token
+    result = subprocess.run(["git", *options, *args], cwd=store, env=env, capture_output=True)
+    if check and result.returncode:
+        # Neither remote-controlled messages nor authentication details belong in workflow logs.
+        raise SystemExit(f"Could not prepare immutable Git objects (Git exit {result.returncode})")
+    return result
 
-    def git(*args: str, extra_env: dict[str, str] | None = None) -> bytes:
-        result = subprocess.run(
-            ["git", *args], cwd=store, env=env | (extra_env or {}), capture_output=True
-        )
-        if result.returncode:
-            # Neither remote-controlled messages nor authentication details belong in workflow logs.
-            raise SystemExit(
-                f"Could not prepare immutable Git objects (Git exit {result.returncode})"
-            )
-        return result.stdout
 
-    git("init", "--bare", "--quiet", "--template=")
-    options = [
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "protocol.https.allow=always",
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "credential.helper=",
-    ]
-    if token:
-        options.extend(["-c", f"credential.helper={CREDENTIAL_HELPER}"])
-    git(
-        *options,
+def populate_store(store: Path, url: str, sha: str, token: str) -> None:
+    # A fresh config and empty template keep checkout-local config and hooks out of the fetch.
+    run_git(store, "init", "--bare", "--quiet", "--template=")
+    run_git(store, "config", "--local", "remote.origin.url", url)
+    fetch = (
         "fetch",
         "--quiet",
         "--no-recurse-submodules",
+        "--no-tags",
+        "--filter=blob:none",
         "--",
-        url,
+        "origin",
+    )
+    run_git(
+        store,
+        *fetch,
         "+refs/heads/*:refs/remotes/origin/*",
         "+refs/tags/*:refs/tags/*",
-        sha,
-        extra_env={"DETECTION_TOKEN": token},
+        token=token,
     )
-    if git("cat-file", "-t", sha).strip() != b"commit":
+    kind = run_git(store, "cat-file", "-t", sha, check=False)
+    if kind.returncode:
+        run_git(store, *fetch, sha, token=token)
+        kind = run_git(store, "cat-file", "-t", sha)
+    if kind.stdout.strip() != b"commit":
         raise SystemExit("Detection source SHA must identify a commit")
     # Retain HEAD-relative comparisons without checking out the commit.
-    git("update-ref", "--no-deref", "HEAD", sha)
+    run_git(store, "update-ref", "--no-deref", "HEAD", sha)
+
+
+def prepare_comparison(store: Path, base: str, token: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise SystemExit("Change detection requires a resolved comparison base SHA")
+    # The pinned detector uses this diff. Hydrate only blobs needed for rename similarity
+    # before handing off to the detector without credentials or network access.
+    run_git(store, "diff", "--name-only", f"{base}...HEAD", token=token)
 
 
 def main() -> None:
@@ -193,6 +204,9 @@ def main() -> None:
         return
 
     token = os.environ.pop("DETECTION_TOKEN", "")
+    if len(sys.argv) == 3 and sys.argv[1] == "--prepare-comparison":
+        prepare_comparison(Path.cwd(), sys.argv[2], token)
+        return
     sha, repo, parent = validate_target()
     validate_event(repo, sha)
     url = repository_url(os.environ["GITHUB_SERVER_URL"], repo)

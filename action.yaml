@@ -56,6 +56,17 @@ runs:
       shell: bash
       working-directory: ${{ steps.target.outputs.git-dir }}
       env:
+        GIT_ALLOW_PROTOCOL: ""
+        GIT_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_COMMON_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_OBJECT_DIRECTORY: ${{ steps.target.outputs.git-dir }}/objects
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: ""
+        GIT_CONFIG_NOSYSTEM: "1"
+        GIT_CONFIG_GLOBAL: ${{ steps.target.outputs.git-dir }}/no-global-config
+        GIT_CONFIG_COUNT: "0"
+        GIT_CONFIG_PARAMETERS: ""
+        HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
+        XDG_CONFIG_HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
         INPUT_BASE_REF: ${{ inputs.base-ref }}
       run: |
         set -euo pipefail
@@ -79,9 +90,30 @@ runs:
         base_sha="$(git rev-parse --verify --end-of-options "${candidate}^{commit}")"
         printf 'base-ref=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
 
+    - name: Prepare Git objects needed for comparison
+      shell: bash
+      working-directory: ${{ steps.target.outputs.git-dir }}
+      env:
+        BASE_SHA: ${{ steps.base.outputs.base-ref }}
+        DETECTION_TOKEN: ${{ github.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/git_objects.py" --prepare-comparison "$BASE_SHA"
+
     - name: Detect relevant changes
       id: filter
       uses: Framework-R-D/action-detect-relevant-changes@6ede78eec7af8d0e271a2bd2bd8b08f8a7bc9cba # v1
+      # Match the Git store and config used for hydration so rename analysis stays offline.
+      env:
+        GIT_ALLOW_PROTOCOL: ""
+        GIT_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_COMMON_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_OBJECT_DIRECTORY: ${{ steps.target.outputs.git-dir }}/objects
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: ""
+        GIT_CONFIG_NOSYSTEM: "1"
+        GIT_CONFIG_GLOBAL: ${{ steps.target.outputs.git-dir }}/no-global-config
+        GIT_CONFIG_COUNT: "0"
+        GIT_CONFIG_PARAMETERS: ""
+        HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
+        XDG_CONFIG_HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
       with:
         repo-path: ${{ steps.target.outputs.git-dir }}
         base-ref: ${{ steps.base.outputs.base-ref }}

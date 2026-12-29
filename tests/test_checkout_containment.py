@@ -14,6 +14,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import yaml
+
 ACTION = Path(__file__).parents[1] / "action.yaml"
 HELPER = ACTION.with_name("git_objects.py")
 MODULE = runpy.run_path(str(HELPER))
@@ -129,7 +131,7 @@ class CheckoutContainmentTests(unittest.TestCase):
             self.assertFalse((root / "outputs").exists())
 
     def test_bare_fetch_keeps_comparison_objects_without_a_worktree(self) -> None:
-        """Use real Git for an exact, unadvertised head and branch/tag comparisons."""
+        """Use real Git for staged partial fetches, rename hydration, and offline comparison."""
         with tempfile.TemporaryDirectory(prefix="bare-fetch-test-") as tmp:
             root = Path(tmp)
             remote = root / "remote"
@@ -140,11 +142,13 @@ class CheckoutContainmentTests(unittest.TestCase):
             checkout.mkdir()
             output = root / "outputs"
             token = "fixture-token"
+            url = "https://github.example/Example/target"
             env = {
                 "PATH": os.environ["PATH"],
                 "HOME": tmp,
                 "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_ALLOW_PROTOCOL": "",
                 "GIT_AUTHOR_NAME": "Test",
                 "GIT_COMMITTER_NAME": "Test",
                 "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -155,8 +159,17 @@ class CheckoutContainmentTests(unittest.TestCase):
                 return subprocess.check_output(["git", *args], cwd=cwd, env=env, text=True).strip()
 
             git("init", "--quiet", "--template=", "-b", "main")
+            git("config", "uploadpack.allowFilter", "true")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            (remote / "history-only.txt").write_text("not needed for detection\n")
+            git("add", ".")
+            git("commit", "--quiet", "-m", "history")
+            ancestor = git("rev-parse", "HEAD")
+            history_blob = git("rev-parse", "HEAD:history-only.txt")
+            git("rm", "--quiet", "history-only.txt")
+            rename_content = "".join(f"int rename_line_{i};\n" for i in range(20))
             (remote / "deleted.cpp").write_text("int deleted;\n")
-            (remote / "old.cpp").write_text("int renamed;\n")
+            (remote / "old.cpp").write_text(rename_content)
             (remote / "unrelated.md").write_text("not source\n")
             git("add", ".")
             git("commit", "--quiet", "-m", "base")
@@ -165,8 +178,11 @@ class CheckoutContainmentTests(unittest.TestCase):
             git("switch", "--quiet", "--detach")
             git("rm", "--quiet", "deleted.cpp", "unrelated.md")
             git("mv", "old.cpp", "new.md")
+            (remote / "new.md").write_text(rename_content + "// modified\n")
+            git("add", "new.md")
             git("commit", "--quiet", "-m", "head")
             head = git("rev-parse", "HEAD")
+            renamed_blob = git("rev-parse", "HEAD:new.md")
             # An existing checkout must not be reused or modified by detection.
             git("init", "--quiet", "--template=", cwd=checkout)
             config = (checkout / ".git/config").read_bytes()
@@ -175,15 +191,21 @@ class CheckoutContainmentTests(unittest.TestCase):
             fetched = []
 
             def local_transport(args, **kwargs):
-                if "fetch" in args:
-                    fetched.append(args)
+                command = next((arg for arg in args[1:] if arg in ("fetch", "diff")), None)
+                if command and kwargs["env"].get("DETECTION_TOKEN"):
                     self.assertIn("http.followRedirects=false", args)
-                    self.assertIn("protocol.allow=never", args)
-                    self.assertIn("protocol.https.allow=always", args)
-                    self.assertIn("--no-recurse-submodules", args)
+                    self.assertEqual(kwargs["env"]["GIT_ALLOW_PROTOCOL"], "https")
                     self.assertNotIn(token, str(args))
                     self.assertEqual(kwargs["env"]["DETECTION_TOKEN"], token)
-                    split = args.index("fetch")
+                    split = args.index(command)
+                    self.assertEqual(
+                        git("config", "--get", "remote.origin.url", cwd=kwargs["cwd"]), url
+                    )
+                    if command == "fetch":
+                        self.assertIn("--no-recurse-submodules", args)
+                        self.assertIn("--filter=blob:none", args)
+                        self.assertEqual(args[args.index("--") + 1], "origin")
+                        fetched.append(args[args.index("--") + 2 :])
                     # Exercise the credential helper with Git and a sentinel, not a real token.
                     credential = run(
                         [*args[:split], "credential", "fill"],
@@ -192,10 +214,12 @@ class CheckoutContainmentTests(unittest.TestCase):
                         **kwargs,
                     )
                     self.assertIn(b"password=fixture-token\n", credential.stdout)
-                    self.assertEqual(args[split + 4], "https://github.example/Example/target")
-                    args = ["git", *args[split : split + 4], str(remote), *args[split + 5 :]]
+                    kwargs["env"] = kwargs["env"] | {"GIT_ALLOW_PROTOCOL": "file"}
+                    args = ["git", "-c", f"url.{remote.as_uri()}.insteadOf={url}", *args[1:]]
                 else:
                     self.assertNotIn("DETECTION_TOKEN", kwargs.get("env", {}))
+                    if "cat-file" in args:
+                        self.assertEqual(kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
                 return run(args, **kwargs)
 
             action_env = env | {
@@ -208,22 +232,69 @@ class CheckoutContainmentTests(unittest.TestCase):
                 "INPUT_PATH": "source",
                 "DETECTION_TOKEN": token,
             }
-            with (
-                patch.dict(os.environ, action_env, clear=True),
-                patch.object(sys, "argv", [str(HELPER)]),
-                patch.object(subprocess, "run", side_effect=local_transport),
-            ):
-                run_helper()
 
-            self.assertEqual(len(fetched), 1)
-            outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
-            store = Path(outputs["git-dir"])
-            self.assertEqual(outputs["sha"], head)
+            def fetch(snapshot: str) -> Path:
+                with (
+                    patch.dict(
+                        os.environ,
+                        action_env | {"INPUT_SHA": snapshot, "INPUT_HEAD": snapshot},
+                        clear=True,
+                    ),
+                    patch.object(sys, "argv", [str(HELPER)]),
+                    patch.object(subprocess, "run", side_effect=local_transport),
+                ):
+                    run_helper()
+                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(outputs["sha"], snapshot)
+                output.unlink()
+                return Path(outputs["git-dir"])
+
+            def cleanup(store: Path) -> None:
+                with (
+                    patch.dict(
+                        os.environ, action_env | {"DETECTION_GIT_DIR": str(store)}, clear=True
+                    ),
+                    patch.object(sys, "argv", [str(HELPER), "--cleanup"]),
+                ):
+                    run_helper()
+                self.assertFalse(store.exists())
+
+            history_refspecs = ["+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"]
+            reachable = fetch(ancestor)
+            self.assertEqual(fetched, [history_refspecs])
+            self.assertEqual(git("rev-parse", "HEAD", cwd=reachable), ancestor)
+            cleanup(reachable)
+
+            fetched.clear()
+            store = fetch(head)
+            self.assertEqual(fetched, [history_refspecs, [head]])
             self.assertEqual(store.parent, checkout.resolve())
             self.assertEqual(git("rev-parse", "--is-bare-repository", cwd=store), "true")
             self.assertEqual(git("rev-parse", "HEAD", cwd=store), head)
             self.assertEqual(git("rev-parse", "refs/remotes/origin/main", cwd=store), base)
             self.assertEqual(git("rev-parse", "refs/tags/comparison-base", cwd=store), base)
+            ambient_config = root / "ambient.gitconfig"
+            ambient_config.write_text("[diff]\n\trenames = false\n")
+            ambient = env | {
+                "GIT_DIR": str(checkout / ".git"),
+                "GIT_COMMON_DIR": str(checkout / ".git"),
+                "GIT_OBJECT_DIRECTORY": str(checkout / ".git/objects"),
+                "GIT_CONFIG_GLOBAL": str(ambient_config),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "diff.renames",
+                "GIT_CONFIG_VALUE_0": "false",
+            }
+            steps = {
+                step.get("id"): step
+                for step in yaml.safe_load(ACTION.read_text())["runs"]["steps"]
+            }
+
+            def step_env(step_id: str) -> dict[str, str]:
+                return ambient | {
+                    key: value.replace("${{ steps.target.outputs.git-dir }}", str(store))
+                    for key, value in steps[step_id]["env"].items()
+                }
+
             for comparison in (
                 "main",
                 "refs/heads/main",
@@ -235,30 +306,44 @@ class CheckoutContainmentTests(unittest.TestCase):
                 run(
                     ["bash", "-e", "-c", step_script("Resolve base comparison ref")],
                     cwd=store,
-                    env=env | {"GITHUB_OUTPUT": str(base_output), "INPUT_BASE_REF": comparison},
+                    env=step_env("base")
+                    | {"GITHUB_OUTPUT": str(base_output), "INPUT_BASE_REF": comparison},
                     check=True,
                     capture_output=True,
                 )
                 self.assertEqual(base_output.read_text(), f"base-ref={base}\n")
                 base_output.unlink()
             self.assertEqual(git("ls-tree", "--name-only", head, cwd=store), "new.md")
-            self.assertEqual(
-                git("diff", "--name-status", "-M", f"{base}...{head}", cwd=store).splitlines(),
-                ["D\tdeleted.cpp", "R100\told.cpp\tnew.md", "D\tunrelated.md"],
+
+            def has_blob(blob: str) -> bool:
+                return (
+                    run(
+                        ["git", "cat-file", "-e", blob], cwd=store, env=env, capture_output=True
+                    ).returncode
+                    == 0
+                )
+
+            self.assertFalse(has_blob(renamed_blob))
+            with (
+                patch.dict(os.environ, ambient, clear=True),
+                patch.object(subprocess, "run", side_effect=local_transport),
+            ):
+                MODULE["prepare_comparison"](store, base, token)
+            self.assertTrue(has_blob(renamed_blob))
+            self.assertFalse(has_blob(history_blob))
+            diff = ("diff", "--name-only", f"{base}...{head}")
+            offline = subprocess.check_output(
+                ["git", *diff], cwd=store, env=step_env("filter"), text=True
             )
+            self.assertEqual(offline.strip(), git(*diff))
+            self.assertEqual(offline.splitlines(), ["deleted.cpp", "new.md", "unrelated.md"])
             self.assertFalse((store / "new.md").exists())
             self.assertNotIn(token, (store / "config").read_text())
             self.assertNotIn("credential", (store / "config").read_text())
 
-            with (
-                patch.dict(os.environ, action_env | {"DETECTION_GIT_DIR": str(store)}, clear=True),
-                patch.object(sys, "argv", [str(HELPER), "--cleanup"]),
-            ):
-                run_helper()
-            self.assertFalse(store.exists())
+            cleanup(store)
             self.assertEqual((checkout / ".git/config").read_bytes(), config)
 
-            output.unlink()
             for rejected, message in (
                 (git("rev-parse", "HEAD^{tree}"), "must identify a commit"),
                 ("a" * 40, "Could not prepare immutable Git objects"),
