@@ -187,9 +187,45 @@ jobs:
         with:
           checkout_path: ${{ needs.setup.outputs.checkout_path }}
 
+  detector-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out candidate action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run candidate against a known change
+        id: detect
+        uses: ./
+        with:
+          checkout-path: detector-fixture
+          repo: ${{ github.repository }}
+          # Use an existing immutable change so the expected result is independent of the PR diff.
+          ref: ca0f7353012a164c346697db6eb8e89df27ca9a0
+          base-ref: c99f8a1e10b9ff7574b1d4f9d6ba7646b45ed690
+          include-globs: action.yaml
+      - name: Verify detection and temporary store cleanup
+        env:
+          HAS_CHANGES: ${{ steps.detect.outputs.has_changes }}
+          MATCHED_FILES: ${{ steps.detect.outputs.matched_files }}
+        run: |
+          [[ "$HAS_CHANGES" == true && "$MATCHED_FILES" == action.yaml ]]
+          remaining=$(find detector-fixture -mindepth 1 -print -quit)
+          [[ -z "$remaining" ]]
+
   ci-gate:
     needs:
-      [setup, actionlint, yaml-check, guardrail-test, markdown-check, codeql]
+      [
+        setup,
+        actionlint,
+        yaml-check,
+        guardrail-test,
+        markdown-check,
+        codeql,
+        detector-smoke,
+      ]
     if: always()
     permissions: {}
     runs-on: ubuntu-latest
@@ -203,6 +239,7 @@ jobs:
           jq -e --arg yaml "$RUN_YAML" --arg md "$RUN_MD" '
             def ok($run): . == "success" or ($run == "false" and . == "skipped");
             .setup.result == "success" and .["guardrail-test"].result == "success" and
+            .["detector-smoke"].result == "success" and
             all(.actionlint.result, .["yaml-check"].result, .codeql.result; ok($yaml)) and
             (.["markdown-check"].result | ok($md))
           ' <<< "$JOBS"
