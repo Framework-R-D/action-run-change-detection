@@ -1,6 +1,6 @@
 # `action-run-change-detection`
 
-> Encapsulates checkout, relevant-change detection, and result reporting.
+> Fetches Git objects, detects relevant changes, and reports the result.
 
 ## Usage
 
@@ -14,8 +14,8 @@
 
 | Name | Description | Required | Default |
 |------|-------------|----------|---------|
-| checkout-path | Path to check out code to | true | |
-| ref | The branch, ref, or SHA to checkout | true | |
+| checkout-path | Workspace-relative directory for temporary Git metadata | true | |
+| ref | Source ref; must be the full SHA if `sha` is omitted | true | |
 | sha | Immutable source SHA; required unless ref is already a full SHA | false | |
 | repo | The repository to checkout from | true | |
 | base-ref | The base ref for comparison | true | |
@@ -33,9 +33,18 @@
 
 ## Trust boundary
 
-This action fetches Git objects at an immutable SHA and uses a non-cone `!/*` sparse pattern to exclude all source files. Empty `sparse-checkout` does **not** create an empty or bare checkout in the pinned checkout action; it selects a full checkout. Git must be available, and `head-ref`, when supplied, must equal the same SHA. Legacy branch-only callers must propagate their resolved `sha` before adopting this release. Repository and workspace-relative checkout paths are checked before checkout, including symlink containment. File names are printed with workflow-command interpretation suspended.
-
-The current CodeQL checkout rationale is not a functional suppression. Historical dismissal reasoning that an empty sparse input created a bare repository was incorrect; no remote alert state is changed here. Git-only change detection does not authorize later execution of the target code. The nested detector pin also needs a reviewed release update to adopt its separate filename/output hardening; that unpublished dependency is not supplied by this checkout change.
+The action fetches the immutable source commit and comparison history into a fresh bare repository inside the validated `checkout-path`.
+It does not check out source files, initialize submodules, or reuse an existing checkout's Git configuration, and it removes its temporary repository after detection.
+Git 2.28 or newer is required, and `head-ref`, when supplied, must equal the source SHA.
+Legacy branch-only callers must propagate their resolved `sha` before adopting this release.
+The fetch uses the caller's token permissions and contacts only the runner's HTTPS GitHub origin, without redirects or persisted credentials.
+It requests branch and tag history with `blob:none` first and fetches the immutable SHA directly only if that commit is missing.
+The action hydrates blobs needed for rename comparison before invoking the relevance detector offline.
+As with the previous checkout step, the action rejects the fork repository named in a privileged PR event or a source SHA that matches that fork PR's snapshot metadata.
+This guard applies to `pull_request_target` and fork PR-origin `workflow_run` events, not ordinary `pull_request` events.
+Git-only change detection does not authorize later execution of the target code.
+File names are printed with workflow-command interpretation suspended.
+The nested detector pin is unchanged and does not yet include that project's separate filename/output and deletion/rename hardening.
 
 ## License
 

@@ -1,8 +1,8 @@
 name: "Run Change Detection"
-description: "Encapsulates checkout, detection of relevant changes, and reporting."
+description: "Fetches Git objects, detects relevant changes, and reports the result."
 inputs:
   checkout-path:
-    description: "Path to check out code to"
+    description: "Workspace-relative directory for temporary Git metadata"
     required: true
   ref:
     description: "The branch, ref, or SHA to checkout"
@@ -40,7 +40,7 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Validate immutable detection target
+    - name: Fetch immutable Git objects without checking out source
       id: target
       shell: bash
       env:
@@ -48,64 +48,25 @@ runs:
         INPUT_HEAD: ${{ inputs.head-ref }}
         INPUT_REPO: ${{ inputs.repo }}
         INPUT_PATH: ${{ inputs.checkout-path }}
-      run: |
-        python3 -I - <<'PY'
-        import os
-        import re
-        import subprocess
-        from pathlib import Path
-        sha = os.environ['INPUT_SHA']
-        if not re.fullmatch(r'[0-9a-f]{40}', sha) or sha == '0' * 40:
-            raise SystemExit('Change detection requires a full immutable source SHA')
-        if os.environ['INPUT_HEAD'] and os.environ['INPUT_HEAD'] != sha:
-            raise SystemExit('Detection head must match the checkout snapshot')
-        repo = os.environ['INPUT_REPO']
-        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+', repo) or repo.split('/')[1] in ['.', '..']:
-            raise SystemExit('Invalid repository')
-        value = os.environ['INPUT_PATH']
-        path = Path(value)
-        root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
-        if (
-            not value
-            or value != value.strip()
-            or value.startswith("\ufeff")
-            or value.endswith("\ufeff")
-            or path.is_absolute()
-            or any(part in ['', '.', '..'] for part in value.split('/'))
-            or any(ord(c) < 32 for c in value)
-        ):
-            raise SystemExit('Invalid checkout path')
-        resolved_path = (root / path).resolve()
-        if resolved_path == root or not resolved_path.is_relative_to(root):
-            raise SystemExit('Checkout path must resolve to a workspace subdirectory')
-        version = subprocess.run(['git', '--version'], check=True, capture_output=True, text=True).stdout
-        match = re.search(r'(\d+)\.(\d+)', version)
-        if not match or tuple(map(int, match.groups())) < (2, 28):
-            raise SystemExit('Git 2.28 or newer is required for sparse checkout')
-        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-            output.write(f'sha={sha}\n')
-        PY
-    # Git-only analysis does not run target code. The nonempty exclusion pattern is
-    # essential: actions/checkout treats an empty sparse-checkout input as a full checkout.
-    # This rationale is audit evidence, not an inline CodeQL suppression.
-    - name: Check out source code
-      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-        path: ${{ inputs.checkout-path }}
-        ref: ${{ steps.target.outputs.sha }}
-        repository: ${{ inputs.repo }}
-        persist-credentials: false
-        # Use empty sparse checkout so no PR files are materialized in the working
-        # tree — only git objects are needed for diff and ls-tree operations.
-        sparse-checkout-cone-mode: false
-        sparse-checkout: "!/*"
+        DETECTION_TOKEN: ${{ github.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/git_objects.py"
 
     - name: Resolve base comparison ref
       id: base
       shell: bash
-      working-directory: ${{ inputs.checkout-path }}
+      working-directory: ${{ steps.target.outputs.git-dir }}
       env:
+        GIT_ALLOW_PROTOCOL: ""
+        GIT_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_COMMON_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_OBJECT_DIRECTORY: ${{ steps.target.outputs.git-dir }}/objects
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: ""
+        GIT_CONFIG_NOSYSTEM: "1"
+        GIT_CONFIG_GLOBAL: ${{ steps.target.outputs.git-dir }}/no-global-config
+        GIT_CONFIG_COUNT: "0"
+        GIT_CONFIG_PARAMETERS: ""
+        HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
+        XDG_CONFIG_HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
         INPUT_BASE_REF: ${{ inputs.base-ref }}
       run: |
         set -euo pipefail
@@ -129,11 +90,32 @@ runs:
         base_sha="$(git rev-parse --verify --end-of-options "${candidate}^{commit}")"
         printf 'base-ref=%s\n' "$base_sha" >> "$GITHUB_OUTPUT"
 
+    - name: Prepare Git objects needed for comparison
+      shell: bash
+      working-directory: ${{ steps.target.outputs.git-dir }}
+      env:
+        BASE_SHA: ${{ steps.base.outputs.base-ref }}
+        DETECTION_TOKEN: ${{ github.token }}
+      run: python3 -I "$GITHUB_ACTION_PATH/git_objects.py" --prepare-comparison "$BASE_SHA"
+
     - name: Detect relevant changes
       id: filter
       uses: Framework-R-D/action-detect-relevant-changes@6ede78eec7af8d0e271a2bd2bd8b08f8a7bc9cba # v1
+      # Match the Git store and config used for hydration so rename analysis stays offline.
+      env:
+        GIT_ALLOW_PROTOCOL: ""
+        GIT_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_COMMON_DIR: ${{ steps.target.outputs.git-dir }}
+        GIT_OBJECT_DIRECTORY: ${{ steps.target.outputs.git-dir }}/objects
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: ""
+        GIT_CONFIG_NOSYSTEM: "1"
+        GIT_CONFIG_GLOBAL: ${{ steps.target.outputs.git-dir }}/no-global-config
+        GIT_CONFIG_COUNT: "0"
+        GIT_CONFIG_PARAMETERS: ""
+        HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
+        XDG_CONFIG_HOME: ${{ steps.target.outputs.git-dir }}/no-global-config
       with:
-        repo-path: ${{ inputs.checkout-path }}
+        repo-path: ${{ steps.target.outputs.git-dir }}
         base-ref: ${{ steps.base.outputs.base-ref }}
         head-ref: ${{ steps.target.outputs.sha }}
         file-type: ${{ inputs.file-type }}
@@ -160,3 +142,10 @@ runs:
           echo "::$stop_token::"
           echo "::endgroup::"
         fi
+
+    - name: Remove temporary Git metadata
+      if: always() && steps.target.outputs.git-dir != ''
+      shell: bash
+      env:
+        DETECTION_GIT_DIR: ${{ steps.target.outputs.git-dir }}
+      run: python3 -I "$GITHUB_ACTION_PATH/git_objects.py" --cleanup
